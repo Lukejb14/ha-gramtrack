@@ -7,7 +7,8 @@ picker the HomeKit integration uses.
 
 The integration publishes `sensor.gramtrack`, whose attributes list the
 entity IDs you selected (and, optionally, `sensor.gramtrack_home_layout`;
-see [Home layout from a dashboard](#home-layout-from-a-dashboard)). The GramTrack app reads that
+see [Home layout from a dashboard](#home-layout-from-a-dashboard); and
+`sensor.gramtrack_maintenance`, see [Maintenance](#maintenance)). The GramTrack app reads that
 through Home Assistant's normal `/api/states` endpoint and renders a chip
 for each one (mixed domains are fine — weather, binary sensors, climate,
 locks, switches, etc.).
@@ -121,8 +122,56 @@ than empty.
 The layout attributes aren't recorded in history, so a dashboard of many
 devices (tens of KB) never meets the recorder's 16 KB attribute limit.
 
+## Maintenance
+
+Since 1.4.0, `sensor.gramtrack_maintenance` says which Zigbee battery
+device has gone quiet or needs a recharge soon. It only reads; nothing is
+set up and nothing is sent anywhere.
+
+- **Tracked:** every device with a battery sensor (device class `battery`)
+  from ZHA, or from MQTT (Zigbee2MQTT). Found in the entity and device
+  registries, kept up to date when they change.
+- **State:** the number of open alerts (dead or offline, not snoozed, not
+  dismissed).
+- **Attributes** (none recorded in history): `v` (1), `as_of` (epoch
+  seconds), and `items`, one per tracked device: `device` (registry id),
+  `name`, `area`, `shape` (`leak`, `door`, `temp`, `button` or `other`),
+  `entity` (its main entity), `kind` (`dead`, `offline`, `recharge` or
+  `ok`), `since`, `level` (0 to 100), `news`, `snoozed_until`, `dismissed`,
+  `last_charged`, `full_at`, `no_percent` and `weeks` (52 weekly means,
+  oldest first, `null` for a week without a reading). Times are epoch
+  seconds; `since`, `level`, `snoozed_until`, `last_charged` and `full_at`
+  can be `null`.
+- **The rules** (all in `maintenance.py`):
+  - *Offline / dead:* every entity of the device unavailable for 24 hours,
+    alone. Dead when its last battery level was 10% or under, else offline.
+    When half or more of an integration's reporting devices (and at least
+    two) drop within the same 60 seconds, that is a restart: their 24 hours
+    only start once a device of that integration reports again. Home
+    Assistant's own start counts as a restart.
+  - *Recharge soon:* still reporting, and 15% or under, or the last 28
+    days' slope takes it under 7% within 30 days.
+  - *Percent says nothing:* models that read 100% until they stop (and any
+    device seen going silent from 90% or more) are never "recharge soon",
+    and are offline, not dead, when they stop.
+  - *Charged:* the level stands 15 points or more above the lowest of the
+    last 14 days (or above its level before a silence), and still does a
+    day later. `last_charged` is the rise; `full_at` the median of the 7
+    days after.
+  - *Clears by itself:* offline and dead when the device reports again;
+    recharge soon on a charge.
+  - *News:* offline or dead since under 7 days, not snoozed, not dismissed.
+- **History:** the integration keeps one sample a day per device in
+  `.storage/gramtrack.maintenance`. At its first start it fills the last
+  year from the recorder's long-term statistics, if it can; without them
+  the curves start that day.
+
 ## Changelog
 
+- **1.4.0**: `sensor.gramtrack_maintenance`, read only: each Zigbee (ZHA
+  or Zigbee2MQTT) battery device, whether it is offline, dead or needs a
+  recharge soon, its last charge and a year of weekly levels, filled once
+  from the recorder's statistics. `recorder` joins `after_dependencies`.
 - **1.3.0**: a tile's `device` names its `integration` (the config entry's
   domain) and carries `twins`: the same appliance through another
   integration (same model, one device of it on each side), each with its

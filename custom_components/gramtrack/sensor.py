@@ -11,6 +11,12 @@ Options) publishes that dashboard as the app's Home layout:
   - state: when the tiles last changed (ISO, UTC); unknown when the
            dashboard is missing
   - attributes: source, version, last_changed, stale, buildings, ignored
+
+`sensor.gramtrack_maintenance` (since 1.4.0) lists the tracked Zigbee
+battery devices (``maintenance.py`` holds the rules):
+  - state: the number of open alerts (dead or offline, not snoozed, not
+           dismissed)
+  - attributes: v, as_of, items (one per tracked device), none recorded
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import CONF_ENTITIES, DOMAIN
 from .coordinator import HomeLayoutCoordinator
 from .layout import sensor_view
+from .maintenance_coordinator import MaintenanceCoordinator
 
 
 async def async_setup_entry(
@@ -34,9 +41,13 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     entities: list[SensorEntity] = [GramTrackSensor(entry)]
-    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if coordinator is not None:
-        entities.append(GramTrackHomeLayoutSensor(entry, coordinator))
+    running = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    layout = running.get("layout")
+    if layout is not None:
+        entities.append(GramTrackHomeLayoutSensor(entry, layout))
+    maintenance = running.get("maintenance")
+    if maintenance is not None:
+        entities.append(GramTrackMaintenanceSensor(entry, maintenance))
     async_add_entities(entities)
 
 
@@ -106,3 +117,33 @@ class GramTrackHomeLayoutSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return sensor_view(self._coordinator.state, self._coordinator.url_path)[1]
+
+
+class GramTrackMaintenanceSensor(SensorEntity):
+    """The tracked Zigbee battery devices, and which ones need a hand."""
+
+    _attr_should_poll = False
+    _attr_icon = "mdi:battery-alert"
+    # The items carry 52 weekly numbers a device (several KB in all); like
+    # the layout's buildings they are of no use in history, so none of the
+    # attributes is recorded. The state (the open alerts) is.
+    _unrecorded_attributes = frozenset({"v", "as_of", "items"})
+
+    def __init__(self, entry: ConfigEntry, coordinator: MaintenanceCoordinator) -> None:
+        self._coordinator = coordinator
+        self._attr_unique_id = f"{entry.entry_id}_maintenance"
+        self._attr_name = "GramTrack Maintenance"
+        self._attr_device_info = _device_info(entry)
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self._coordinator.async_add_listener(self.async_write_ha_state)
+        )
+
+    @property
+    def native_value(self) -> int:
+        return self._coordinator.view[0]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return self._coordinator.view[1]
