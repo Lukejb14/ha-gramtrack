@@ -141,6 +141,7 @@ def _replay():
     tracker.begin(T0)
     seen = {}
     news_at_month_end = {}
+    restarts_checked = []
     for day in range(WEEKS * 7):
         week = day // 7
         noon = T0 + day * DAY + 12 * H
@@ -176,6 +177,12 @@ def _replay():
                 if level is not None:
                     tracker.observe(meta["id"], start + 45, True, level)
             tracker.refresh(start + 2 * mt.RESTART_WINDOW)
+        if day in ZIGBEE_RESTARTS or day in HA_RESTARTS:
+            # Each restart's devices are back: none still waits on its 24 h
+            # excuse, so none can turn offline from the restart a day later.
+            waiting = sorted(d for d, record in tracker.devices.items() if record["held"])
+            assert waiting == [], (day, waiting)
+            restarts_checked.append(day)
         tracker.tick(noon + 120, {m["id"]: _value(m["id"], day) for m in tracker.meta.values()})
         if day in MONTH_ENDS:
             month = MONTH_ENDS.index(day)
@@ -183,6 +190,7 @@ def _replay():
             for name in DEVICES:
                 seen.setdefault(name, []).append(items[name]["kind"] if name in items else "-")
             news_at_month_end[month] = {name for name, got in items.items() if got["news"]}
+    assert restarts_checked == sorted(ZIGBEE_RESTARTS | set(HA_RESTARTS))
     end = T0 + (WEEKS * 7 - 1) * DAY + 13 * H
     return tracker, seen, news_at_month_end, end
 

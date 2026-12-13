@@ -179,8 +179,10 @@ def test_a_restart_is_judged_against_the_devices_that_were_reporting():
         tracker.observe(m["id"], t + n, False)
     tracker.refresh(t + mt.RESTART_WINDOW + 10)
     assert all(tracker.devices[m["id"]]["held"] for m in live)
-    # The integration never comes back (the radio is gone): no alert for them.
-    assert alerts(tracker, t + 5 * DAY) == 8
+    # The integration never comes back (the radio is gone): excused 24 h
+    # from the drop's first moment, then all seven at once.
+    assert alerts(tracker, t + DAY - 1) == 8
+    assert alerts(tracker, t + DAY) == 15
 
 
 def test_one_device_dropping_is_alone_even_in_a_two_device_integration():
@@ -190,18 +192,52 @@ def test_one_device_dropping_is_alone_even_in_a_two_device_integration():
     assert item(tracker, "dev_temp_a", T0 + H + DAY)["kind"] == "offline"
 
 
-def test_a_whole_integration_dropping_together_never_alerts():
-    a, b = meta("temp_a", "mqtt", "temp"), meta("temp_b", "mqtt", "temp")
-    tracker = started(a, b, meta("leak_a"))  # a ZHA device reporting changes nothing
-    tracker.observe("dev_temp_a", T0 + H, False)
-    tracker.observe("dev_temp_b", T0 + H + 20, False)
-    tracker.refresh(T0 + H + 100)
-    assert alerts(tracker, T0 + 10 * DAY) == 0
-    tracker.observe("dev_temp_b", T0 + 10 * DAY, True, 100)  # one comes back
-    tracker.refresh(T0 + 10 * DAY)
-    assert tracker.devices["dev_temp_a"]["clock"] == T0 + 10 * DAY
-    got = item(tracker, "dev_temp_a", T0 + 11 * DAY)
-    assert (got["kind"], got["since"]) == ("offline", T0 + H)
+def _mqtt_trio_dropped(drop):
+    """Three MQTT devices (and one ZHA device, which changes nothing) that
+    all drop together at ``drop``."""
+    devices = [meta(f"temp_{n}", "mqtt", "temp") for n in "abc"]
+    tracker = started(*devices, meta("leak_a"))
+    for n, m in enumerate(devices):
+        tracker.observe(m["id"], drop + 10 * n, False)
+    tracker.refresh(drop + 100)
+    assert all(tracker.devices[m["id"]]["held"] for m in devices)
+    return tracker, devices
+
+
+def test_a_whole_integration_that_never_comes_back_is_offline_24_hours_after_the_drop():
+    drop = T0 + H
+    tracker, devices = _mqtt_trio_dropped(drop)
+    assert tracker.next_wake(drop + 100) == drop + DAY
+    assert alerts(tracker, drop + DAY - 1) == 0
+    assert alerts(tracker, drop + DAY) == 3
+    for n, m in enumerate(devices):
+        got = item(tracker, m["id"], drop + DAY)
+        assert (got["kind"], got["since"], got["news"]) == ("offline", drop + 10 * n, True)
+    tracker.observe("dev_temp_b", T0 + 10 * DAY, True, 100)  # one comes back: it clears
+    assert alerts(tracker, T0 + 10 * DAY) == 2
+
+
+def test_a_whole_integration_back_within_24_hours_gives_no_alert():
+    drop = T0 + H
+    tracker, devices = _mqtt_trio_dropped(drop)
+    back = drop + 23 * H
+    for n, m in enumerate(devices):
+        tracker.observe(m["id"], back + n, True, 40)
+    for t in (back, drop + DAY, drop + 3 * DAY):
+        assert alerts(tracker, t) == 0
+
+
+def test_a_peer_back_within_24_hours_starts_the_others_own_24_hours():
+    drop = T0 + H
+    tracker, _ = _mqtt_trio_dropped(drop)
+    back = drop + 23 * H
+    tracker.observe("dev_temp_a", back, True, 40)
+    assert alerts(tracker, drop + DAY) == 0
+    assert tracker.devices["dev_temp_b"]["clock"] == back
+    assert alerts(tracker, back + DAY - 1) == 0
+    assert alerts(tracker, back + DAY) == 2
+    got = item(tracker, "dev_temp_c", back + DAY)
+    assert (got["kind"], got["since"], got["news"]) == ("offline", drop + 20, True)
 
 
 def test_a_start_starts_no_clock_and_since_comes_back_from_the_store():
@@ -238,14 +274,89 @@ def test_a_device_down_after_a_start_waits_for_a_peer_and_keeps_its_last_seen():
     again.begin(start)
     again.observe("dev_leak_a", start, False)
     again.observe("dev_leak_b", start, False)
-    again.refresh(start + 2 * DAY)
+    again.refresh(start + 23 * H)
     assert again.devices["dev_leak_a"]["clock"] is None  # nothing reports yet: a restart
-    back = start + 2 * DAY + 60
+    back = start + 23 * H + 60
     again.observe("dev_leak_b", back, True, 40)
     again.refresh(back)
     assert again.devices["dev_leak_a"]["clock"] == back
     got = item(again, "dev_leak_a", back + DAY)
     assert (got["kind"], got["since"]) == ("offline", stopped)
+
+
+def test_nothing_back_after_a_start_is_offline_24_hours_after_the_start():
+    a, b = meta("leak_a"), meta("leak_b")
+    tracker = started(a, b)
+    stopped = T0 + 5 * H
+    saved = json.loads(json.dumps(tracker.dump(stopped)))
+    start = T0 + 6 * H
+    again = Tracker(saved)
+    again.set_devices([a, b])
+    again.begin(start)
+    again.observe("dev_leak_a", start, False)
+    again.observe("dev_leak_b", start, False)
+    assert alerts(again, start + DAY - 1) == 0
+    assert alerts(again, start + DAY) == 2
+    got = item(again, "dev_leak_a", start + DAY)
+    assert (got["kind"], got["since"], got["news"]) == ("offline", stopped, True)
+
+
+def test_a_start_gives_a_drop_still_waiting_24_hours_from_the_start():
+    """Held at the stop, off longer than the 24 h: no alert at the start
+    itself (every entity reads unavailable then), 24 h after it instead."""
+    drop = T0 + H
+    tracker, devices = _mqtt_trio_dropped(drop)
+    stopped = drop + 10 * H
+    saved = json.loads(json.dumps(tracker.dump(stopped)))
+    start = drop + 30 * H
+    again = Tracker(saved)
+    again.set_devices(list(tracker.meta.values()))
+    again.begin(start)
+    for m in again.meta.values():
+        again.observe(m["id"], start, False)
+    again.observe("dev_leak_a", start + 45, True, 40)  # ZHA is back; MQTT is not
+    assert alerts(again, start + 60) == 0
+    assert alerts(again, start + DAY - 1) == 0
+    assert alerts(again, start + DAY) == 3
+    got = item(again, "dev_temp_a", start + DAY)
+    assert (got["kind"], got["since"]) == ("offline", drop)
+
+
+# Silent at install -----------------------------------------------------------
+
+
+def _installed(now, *downs_and_ups):
+    tracker = Tracker()
+    tracker.set_devices([m for m, _ in downs_and_ups])
+    tracker.begin(now)
+    for m, up in downs_and_ups:
+        tracker.observe(m["id"], now, up, 40 if up else None)
+    tracker.refresh(now)
+    return tracker
+
+
+def test_a_whole_integration_silent_at_install_is_offline_24_hours_later_with_no_news():
+    install = T0 + 60 * DAY
+    a, b = meta("temp_a", "mqtt", "temp"), meta("temp_b", "mqtt", "temp")
+    tracker = _installed(install, (a, False), (b, False), (meta("leak_a"), True))
+    assert alerts(tracker, install + DAY - 1) == 0
+    assert alerts(tracker, install + DAY) == 2
+    for m in (a, b):
+        got = item(tracker, m["id"], install + DAY)
+        assert (got["kind"], got["since"], got["news"]) == ("offline", install, False)
+
+
+def test_a_device_silent_at_install_alone_counts_from_the_install_time():
+    install = T0 + 60 * DAY
+    tracker = _installed(install, (meta("leak_a"), False), (meta("leak_b"), True))
+    assert alerts(tracker, install + DAY - 1) == 0
+    got = item(tracker, "dev_leak_a", install + DAY)
+    assert (got["kind"], got["since"], got["news"]) == ("offline", install, False)
+    # Back, then silent again: that silence is news like any other.
+    tracker.observe("dev_leak_a", install + 2 * DAY, True, 40)
+    drop_alone(tracker, "dev_leak_a", install + 3 * DAY)
+    again = item(tracker, "dev_leak_a", install + 4 * DAY)
+    assert (again["kind"], again["since"], again["news"]) == ("offline", install + 3 * DAY, True)
 
 
 # RECHARGE SOON -------------------------------------------------------------
@@ -455,7 +566,7 @@ def test_backfill_learns_from_a_lone_gap_at_90_or_more():
     assert item(tracker, "dev_temp_c", now)["no_percent"] is False
 
 
-def test_backfill_holds_an_integration_that_went_quiet_together():
+def test_backfill_holds_an_integration_that_went_quiet_together_for_24_hours():
     a, b = meta("temp_a", "mqtt", "temp"), meta("temp_b", "mqtt", "temp")
     now = T0 + 60 * DAY
     tracker = Tracker()
@@ -467,6 +578,10 @@ def test_backfill_holds_an_integration_that_went_quiet_together():
     tracker.backfill(now, {"dev_temp_a": _rows(first, [80] * 30), "dev_temp_b": _rows(first, [70] * 30)})
     assert alerts(tracker, now + 1) == 0
     assert item(tracker, "dev_temp_a", now + 1)["kind"] == "ok"
+    assert alerts(tracker, now + DAY - 1) == 0
+    assert alerts(tracker, now + DAY) == 2  # a mass drop at the install: excused 24 h, no more
+    got = item(tracker, "dev_temp_a", now + DAY)
+    assert (got["kind"], got["since"], got["news"]) == ("offline", (first + 30) * DAY, False)
 
 
 def test_backfill_does_not_override_live_samples():

@@ -146,9 +146,12 @@ set up and nothing is sent anywhere.
   - *Offline / dead:* every entity of the device unavailable for 24 hours,
     alone. Dead when its last battery level was 10% or under, else offline.
     When half or more of an integration's reporting devices (and at least
-    two) drop within the same 60 seconds, that is a restart: their 24 hours
-    only start once a device of that integration reports again. Home
-    Assistant's own start counts as a restart.
+    two) drop within the same 60 seconds, that is a restart, excused for
+    24 hours at most: if a device of that integration reports within them,
+    each one's own 24 hours start then; if none does, every device of the
+    drop is offline (or dead) at once, since the drop. Home Assistant's own
+    start counts as a restart. A device already down when first seen (at
+    the install) counts from its last statistic, or from the install.
   - *Recharge soon:* still reporting, and 15% or under, or the last 28
     days' slope takes it under 7% within 30 days.
   - *Percent says nothing:* models that read 100% until they stop (and any
@@ -160,7 +163,8 @@ set up and nothing is sent anywhere.
     days after.
   - *Clears by itself:* offline and dead when the device reports again;
     recharge soon on a charge.
-  - *News:* offline or dead since under 7 days, not snoozed, not dismissed.
+  - *News:* offline or dead since under 7 days, not snoozed, not
+    dismissed, and not already down when first seen.
 - **History:** the integration keeps one sample a day per device in
   `.storage/gramtrack.maintenance`. At its first start it fills the last
   year from the recorder's long-term statistics, if it can; without them

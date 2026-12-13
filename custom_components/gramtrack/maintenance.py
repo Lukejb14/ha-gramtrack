@@ -14,11 +14,18 @@ own time zone is never used.
 The rules (each number is a constant below):
 - SILENT: every entity of the device unavailable for 24 h, alone. A drop
   is not the device's own when half or more of its integration's reporting
-  devices, and at least two, dropped within the same 60 s (a restart):
-  its 24 h then only start once a device of that integration reports
-  again. Home Assistant's own start counts as such a restart, so nothing
-  starts a 24 h clock at a start; a silence already counting keeps its
-  ``since`` and clock from the store.
+  devices, and at least two, dropped within the same 60 s (a restart).
+  That excuses them for 24 h at most: when a device of the integration
+  reports within 24 h of the drop, each one's own 24 h start then; when
+  none does, the excuse ends and every device of the drop is silent since
+  the drop, all together (a dead coordinator must not look clean). Home
+  Assistant's own start counts as such a restart, so nothing starts a 24 h
+  clock at a start; a silence already counting keeps its ``since`` and
+  clock from the store.
+- SILENT AT INSTALL: a device down when first seen (at the install, or
+  when it is new to the store) counts as silent since its last statistic
+  (the back-fill) or, without one, since that moment. Its silence is never
+  news: nothing turns amber at an install.
 - DEAD or OFFLINE: a silent device whose last level was 10% or under is
   dead, else offline. A model whose percent says nothing is always offline.
 - RECHARGE SOON: reporting, and 15% or under, or the last 28 days' slope
@@ -32,7 +39,8 @@ The rules (each number is a constant below):
   median of the 7 daily samples after it. The back-fill finds them too.
 - CLEARS: dead and offline clear when the device reports again; recharge
   soon clears on a charge.
-- NEWS: dead or offline since under 7 days, not snoozed, not dismissed.
+- NEWS: dead or offline since under 7 days, not snoozed, not dismissed,
+  and not already silent at its install.
 - Snooze and dismiss (set by part C) hide an item from the count and from
   the news; dismiss lasts until the device reports again.
 """
@@ -235,6 +243,9 @@ def _new_record() -> dict[str, Any]:
         "clock": None,  # its 24 h started here (a drop alone)
         "pending": False,  # dropped under 60 s ago: alone or a restart, not judged yet
         "held": False,  # dropped with its integration: waits for a peer to report
+        "held_at": None,  # ... since here, 24 h at most (the drop, or the start)
+        "quiet": False,  # down when first seen (the install): its silence is no news
+        "undated": False,  # down when first seen, no history: since = first sight
         "kind": "ok",  # ok | recharge | silent
         "kind_since": None,
         "level": None,  # last battery level read while reporting
@@ -254,9 +265,9 @@ def _load_record(raw: Any) -> dict[str, Any]:
     record = _new_record()
     if not isinstance(raw, Mapping):
         return record
-    for key in ("down", "pending", "held", "learned", "dismissed"):
+    for key in ("down", "pending", "held", "quiet", "undated", "learned", "dismissed"):
         record[key] = bool(raw.get(key, record[key]))
-    for key in ("down_at", "clock", "kind_since", "seen", "charged", "snoozed_until"):
+    for key in ("down_at", "clock", "held_at", "kind_since", "seen", "charged", "snoozed_until"):
         value = raw.get(key)
         record[key] = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
     for key in ("level", "before", "full_at"):
@@ -298,6 +309,7 @@ class Tracker:
         self.meta: dict[str, dict[str, Any]] = {}
         self.dirty = False
         self._fresh: set[str] = set()  # not yet observed since begin()
+        self._new: set[str] = set()  # new to the store, not yet observed
         self._drops: dict[str, list[tuple[float, str, int]]] = {}
         if isinstance(data, Mapping):
             self.backfilled = bool(data.get("backfilled"))
@@ -339,6 +351,7 @@ class Tracker:
             if device_id not in self.devices:
                 self.devices[device_id] = _new_record()
                 self._fresh.add(device_id)
+                self._new.add(device_id)
                 self.dirty = True
 
     def begin(self, now: float) -> None:
@@ -346,7 +359,9 @@ class Tracker:
 
         Every device's first ``observe`` after this decides: reporting is
         reporting; down is a restart unless the store already had it down,
-        in which case its ``since`` and 24 h clock carry on.
+        in which case its ``since`` and 24 h clock carry on. A start is a
+        restart now, so a device the store had waiting on its peers waits
+        24 h from now (nothing is known of the time Home Assistant was off).
         """
         self._fresh = set(self.devices)
         self._drops.clear()
@@ -354,6 +369,8 @@ class Tracker:
             if record["pending"]:
                 record["pending"] = False
                 record["held"] = True
+            if record["held"]:
+                record["held_at"] = now
                 self.dirty = True
 
     def observe(self, device_id: str, now: float, up: bool, level: Any = None) -> None:
@@ -365,7 +382,9 @@ class Tracker:
         if record is None or meta is None:
             return
         fresh = device_id in self._fresh
+        new = device_id in self._new
         self._fresh.discard(device_id)
+        self._new.discard(device_id)
         integration = meta.get("integration") or ""
         if up:
             if record["down"]:
@@ -376,7 +395,7 @@ class Tracker:
             for other_id in self._members(integration):
                 other = self.devices[other_id]
                 if other_id != device_id and other["held"] and not other["pending"] and other["down"]:
-                    other.update(held=False, clock=now)
+                    other.update(held=False, held_at=None, clock=now)
                     self.dirty = True
             return
         if record["down"]:
@@ -384,9 +403,20 @@ class Tracker:
         record.update(down=True, before=record["level"])
         if fresh:
             # Down at a start (or when first seen): a restart, by definition.
-            record.update(down_at=record["seen"], clock=None, pending=False, held=True)
+            # Never seen reporting (the install): silent since now, unless
+            # the back-fill finds its last statistic.
+            undated = record["seen"] is None
+            record.update(
+                down_at=now if undated else record["seen"],
+                undated=undated,
+                quiet=new,
+                clock=None,
+                pending=False,
+                held=True,
+                held_at=now,
+            )
             if self._peer_reporting(integration, device_id):
-                record.update(held=False, clock=now)
+                record.update(held=False, held_at=None, clock=now)
         else:
             live_before = 1 + sum(
                 1 for other in self._members(integration) if other != device_id and self._reporting(other)
@@ -481,8 +511,10 @@ class Tracker:
                 record["level"] = last_level
             if record["seen"] is None:
                 record["seen"] = last_end
-            if record["down"] and record["down_at"] is None:
-                record["down_at"] = last_end
+            if record["down"] and (record["down_at"] is None or record["undated"]):
+                record.update(down_at=last_end, undated=False)
+                if record["kind"] == _SILENT:
+                    record["kind_since"] = last_end
                 if record["before"] is None:
                     record["before"] = last_level
                 quiet_together = [
@@ -498,7 +530,7 @@ class Tracker:
                     and len(quiet_together) >= RESTART_SHARE * with_data
                 )
                 if now - last_end >= SILENT_AFTER and not together:
-                    record.update(held=False, pending=False, clock=last_end)
+                    record.update(held=False, held_at=None, pending=False, clock=last_end)
         self.backfilled = True
         self.dirty = True
 
@@ -517,7 +549,16 @@ class Tracker:
                 self._judge(device_id, record, integration)
             if record["down"] and record["held"] and not record["pending"]:
                 if self._peer_reporting(integration, device_id):
-                    record.update(held=False, clock=now)
+                    record.update(held=False, held_at=None, clock=now)
+                    self.dirty = True
+                elif record["held_at"] is None:
+                    record["held_at"] = now  # a store from before held_at: 24 h from now
+                    self.dirty = True
+                elif now >= record["held_at"] + SILENT_AFTER:
+                    # 24 h and no peer reported: the excuse ends. The clock is
+                    # put back to the drop, so the drop's devices go silent
+                    # now, together, each since its own drop.
+                    record.update(held=False, clock=record["held_at"], held_at=None)
                     self.dirty = True
             if (
                 record["down"]
@@ -552,6 +593,8 @@ class Tracker:
                 continue
             if record["pending"] and record["down_at"] is not None:
                 times.append(record["down_at"] + RESTART_WINDOW + 1)
+            if record["down"] and record["held"] and record["held_at"] is not None:
+                times.append(record["held_at"] + SILENT_AFTER)
             if record["down"] and record["clock"] is not None and record["kind"] != _SILENT:
                 times.append(record["clock"] + SILENT_AFTER)
             if record["kind"] == _SILENT and record["kind_since"] is not None:
@@ -598,7 +641,9 @@ class Tracker:
 
     def _recover(self, record: dict[str, Any]) -> None:
         was_silent = record["kind"] == _SILENT
-        record.update(down=False, down_at=None, clock=None, pending=False, held=False)
+        record.update(
+            down=False, down_at=None, clock=None, pending=False, held=False, held_at=None, quiet=False, undated=False
+        )
         if was_silent:
             record.update(kind="ok", kind_since=None, dismissed=False)
         self.dirty = True
@@ -612,7 +657,9 @@ class Tracker:
         restart = len(dropped) >= RESTART_MIN_DEVICES and len(dropped) >= RESTART_SHARE * reporting_before
         record["pending"] = False
         if restart:
-            record["held"] = True
+            # Held from the drop's first moment, so the drop's devices end
+            # their excuse together.
+            record.update(held=True, held_at=min([t] + [drop[0] for drop in near]))
         else:
             record["clock"] = t
         self.dirty = True
@@ -704,6 +751,7 @@ class Tracker:
             and now - since < NEWS_FOR
             and snoozed_until is None
             and not dismissed
+            and not record["quiet"]
         )
         last_charged = None if says_nothing else _epoch(record["charged"])
         full_at: int | None = None
